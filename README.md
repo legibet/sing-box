@@ -8,6 +8,11 @@ The universal proxy platform.
 
 https://sing-box.sagernet.org
 
+### SimpleTLS configuration
+
+- Inbound (TCP): [English](docs/configuration/inbound/simpletls.md) · [中文](docs/configuration/inbound/simpletls.zh.md)
+- Outbound: [English](docs/configuration/outbound/simpletls.md) · [中文](docs/configuration/outbound/simpletls.zh.md)
+
 ## License
 
 ```
