@@ -103,8 +103,8 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 // serveStreams runs the per-connection read loop, dispatching one logical
 // stream at a time. Every stream starts with a header frame whose data is
 // [auth?][SocksAddr]; the auth token is present only on the first stream of
-// a connection. The TLS connection is reused for subsequent streams until
-// either side signals a non-reusable shutdown.
+// a connection. The TLS connection is reused for subsequent streams until a
+// stream ends without leaving it aligned.
 func (h *Inbound) serveStreams(ctx context.Context, tlsConn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	defer func() {
 		common.Close(tlsConn)

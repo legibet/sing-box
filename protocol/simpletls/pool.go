@@ -7,20 +7,21 @@ import (
 	"time"
 
 	"github.com/sagernet/sing/common"
+	E "github.com/sagernet/sing/common/exceptions"
 )
 
-// Pool defaults match anytls (30s/30s); they're not exposed because no
-// real-world need has been observed to tune them.
+// Pool defaults match anytls (30s/30s, no cap on idle connections); they're
+// not exposed because no real-world need has been observed to tune them.
 const (
-	maxIdleConnections = 8
-	poolIdleTimeout    = 30 * time.Second
-	poolCheckEvery     = 30 * time.Second
+	poolIdleTimeout = 30 * time.Second
+	poolCheckEvery  = 30 * time.Second
+	poolProbeWait   = time.Millisecond
 )
 
 // connPool maintains a set of idle TLS connections that have already completed
 // authentication. Each connection carries at most one logical stream at a
-// time; once a stream finishes cleanly the connection is returned to the
-// pool. Idle connections are aged out by a background sweeper.
+// time and returns to the pool when that stream ends with the conn still
+// aligned. Idle connections are aged out by a background sweeper.
 type connPool struct {
 	mu       sync.Mutex
 	idle     []pooledConn
@@ -45,7 +46,18 @@ func newConnPool(ctx context.Context) *connPool {
 	return p
 }
 
+// take returns an idle connection that still looks alive, or nil.
 func (p *connPool) take() net.Conn {
+	for {
+		c := p.pop()
+		if c == nil || probe(c) {
+			return c
+		}
+		common.Close(c)
+	}
+}
+
+func (p *connPool) pop() net.Conn {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed || len(p.idle) == 0 {
@@ -59,10 +71,20 @@ func (p *connPool) take() net.Conn {
 	return c
 }
 
+// probe reports whether an idle connection is still usable: nothing should
+// arrive on it, so a short read must time out, which leaves a TLS conn
+// usable. EOF, an error, or stray data means it is dead. A silently dropped
+// path still passes.
+func probe(conn net.Conn) bool {
+	if conn.SetReadDeadline(time.Now().Add(poolProbeWait)) != nil {
+		return false
+	}
+	_, err := conn.Read(make([]byte, 1))
+	return E.IsTimeout(err) && conn.SetReadDeadline(time.Time{}) == nil
+}
+
 // put returns a healthy connection to the pool. The connection is closed
-// instead when the pool is shut down or idle caching is disabled. When the
-// idle cap is reached, the oldest connection is evicted so the pool keeps
-// the connections most recently shown to be alive.
+// instead when the pool is shut down or idle caching is disabled.
 func (p *connPool) put(conn net.Conn) {
 	p.mu.Lock()
 	if p.closed || !p.keepIdle {
@@ -70,14 +92,8 @@ func (p *connPool) put(conn net.Conn) {
 		common.Close(conn)
 		return
 	}
-	var evicted net.Conn
-	if len(p.idle) >= maxIdleConnections {
-		evicted = p.idle[0].conn
-		p.idle = p.idle[1:]
-	}
 	p.idle = append(p.idle, pooledConn{conn: conn, idleSince: time.Now()})
 	p.mu.Unlock()
-	common.Close(evicted)
 }
 
 func (p *connPool) Close() error {
