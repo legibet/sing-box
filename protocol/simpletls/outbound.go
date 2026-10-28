@@ -180,8 +180,8 @@ func (h *Outbound) openStream(stream net.Conn, destination M.Socksaddr, withAuth
 }
 
 // wrapStream attaches the pool-return hook. The hook fires exactly once when
-// the stream finishes: a clean shutdown returns the connection to the pool,
-// otherwise it is closed.
+// the stream finishes: a conn left aligned returns to the pool, otherwise it
+// is closed.
 func (h *Outbound) wrapStream(conn net.Conn) net.Conn {
 	return newStreamConn(conn, func(reusable bool) {
 		if reusable {

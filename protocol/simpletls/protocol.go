@@ -14,18 +14,35 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
 	"io"
+	"net"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-// errEOS is the sentinel returned by readFrame for a clean end-of-stream
-// marker. It is distinct from io.EOF so callers can tell a protocol-level
-// shutdown apart from the underlying connection dropping without one.
-var errEOS = errors.New("simpletls: end of stream")
+// streamEnd is returned by readFrame for a terminal frame, after which the
+// conn stays aligned. err is what the stream reader sees: io.EOF for EOS,
+// the remote reason for Err.
+type streamEnd struct {
+	err error
+}
+
+func (e *streamEnd) Error() string { return e.err.Error() }
+func (e *streamEnd) Unwrap() error { return e.err }
+
+// idleTimeout is returned by readFrame when a read deadline fires before any
+// byte of a frame arrived, so reading can resume after the deadline moves.
+type idleTimeout struct {
+	err error
+}
+
+func (e *idleTimeout) Error() string { return e.err.Error() }
+func (e *idleTimeout) Unwrap() error { return e.err }
+
+// errAborted is what the reader sees for an Err frame without a reason.
+var errAborted = E.Cause(net.ErrClosed, "simpletls: stream aborted by peer")
 
 // Wire-format constants.
 //
@@ -33,14 +50,18 @@ var errEOS = errors.New("simpletls: end of stream")
 //	frameHeader    [2B data length][2B padding length].
 //	maxFrameData   inclusive upper bound on data per frame; the next two
 //	               values are reserved as control markers (frameErr, frameEOS).
-//	frameErr       remote signalled stream failure; padding-length field
+//	frameErr       stream failed or was aborted; padding-length field
 //	               carries the byte length of the utf-8 reason text that
-//	               immediately follows the header.
+//	               immediately follows the header, zero for an abort.
 //	frameEOS       clean end-of-stream; padding-length field must be zero.
 //	paddedFrames   first N frames per direction per stream are padded; matches
 //	               naive's kFirstPaddings, chosen to cover common initial
 //	               handshake bursts. After N frames padding stops for the
 //	               remaining lifetime of the stream.
+//
+// Each direction of a stream ends with exactly one terminal frame, EOS or
+// Err, sent by either side. Once both are through, the next frame on the
+// conn is the next stream's header.
 const (
 	authSize     = sha256.Size
 	frameHeader  = 4
@@ -91,10 +112,9 @@ func writeEOS(w io.Writer) error {
 	return err
 }
 
-// writeErr sends a remote-failure marker carrying msg as the reason text.
-// The peer's readFrame surfaces this as an error from Read, so the caller
-// sees a meaningful reason instead of a bare EOF. msg is truncated to
-// maxFrameData bytes since it has to fit in the uint16 length field.
+// writeErr sends a failure marker carrying msg as the reason text; an empty
+// msg marks an abort. msg is truncated to maxFrameData bytes to fit the
+// uint16 length field.
 func writeErr(w io.Writer, msg string) error {
 	body := []byte(msg)
 	if len(body) > maxFrameData {
@@ -111,7 +131,10 @@ func writeErr(w io.Writer, msg string) error {
 
 func readFrame(r io.Reader) ([]byte, error) {
 	var hdr [frameHeader]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+	if n, err := io.ReadFull(r, hdr[:]); err != nil {
+		if n == 0 && E.IsTimeout(err) {
+			return nil, &idleTimeout{err}
+		}
 		return nil, err
 	}
 	dataLen := binary.BigEndian.Uint16(hdr[0:2])
@@ -122,17 +145,17 @@ func readFrame(r io.Reader) ([]byte, error) {
 		if padLen != 0 {
 			return nil, E.New("simpletls: EOS frame with padding")
 		}
-		return nil, errEOS
+		return nil, &streamEnd{io.EOF}
 	}
 	if dataLen == frameErr {
 		if padLen == 0 {
-			return nil, E.New("remote: unspecified error")
+			return nil, &streamEnd{errAborted}
 		}
 		msg := make([]byte, padLen)
 		if _, err := io.ReadFull(r, msg); err != nil {
 			return nil, err
 		}
-		return nil, E.New("remote: ", string(msg))
+		return nil, &streamEnd{E.New("remote: ", string(msg))}
 	}
 	data := make([]byte, dataLen)
 	if _, err := io.ReadFull(r, data); err != nil {

@@ -114,3 +114,78 @@ func TestOutboundScopeCleanup(t *testing.T) {
 		t.Fatal("pool sweeper was not stopped")
 	}
 }
+
+// An aborted or failed stream must leave the conn aligned for the next one.
+func TestStreamAbortKeepsConn(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+	open := func(conn net.Conn) (*streamConn, chan bool) {
+		reusable := make(chan bool, 1)
+		return newStreamConn(conn, func(r bool) { reusable <- r }), reusable
+	}
+	requireReusable := func(results ...chan bool) {
+		for _, result := range results {
+			select {
+			case r := <-result:
+				require.True(t, r)
+			case <-time.After(2 * time.Second):
+				t.Fatal("stream did not finish")
+			}
+		}
+	}
+
+	// Server aborts while the client is still uploading.
+	client, clientDone := open(clientConn)
+	server, serverDone := open(serverConn)
+	go func(client *streamConn) {
+		for {
+			if _, err := client.Write(make([]byte, 4096)); err != nil {
+				return
+			}
+		}
+	}(client)
+	_, err := server.Read(make([]byte, 1))
+	require.NoError(t, err)
+	require.NoError(t, server.Close())
+	_, err = io.Copy(io.Discard, client)
+	require.ErrorIs(t, err, net.ErrClosed)
+	require.NoError(t, client.Close())
+	requireReusable(clientDone, serverDone)
+
+	// Server reports a dial failure after the client half-closed.
+	client, clientDone = open(clientConn)
+	server, serverDone = open(serverConn)
+	clientErr := make(chan error, 1)
+	go func(client *streamConn) {
+		_, _ = client.Write([]byte("request"))
+		_ = client.CloseWrite()
+		_, err := client.Read(make([]byte, 1))
+		clientErr <- err
+		_ = client.Close()
+	}(client)
+	_, err = io.Copy(io.Discard, server)
+	require.NoError(t, err)
+	require.NoError(t, server.HandshakeFailure(io.ErrUnexpectedEOF))
+	require.NoError(t, server.Close())
+	require.ErrorContains(t, <-clientErr, "remote: unexpected EOF")
+	requireReusable(clientDone, serverDone)
+
+	// The next stream sees exactly its own bytes.
+	client, clientDone = open(clientConn)
+	server, serverDone = open(serverConn)
+	go func(client *streamConn) {
+		_, _ = client.Write([]byte("next"))
+		_ = client.CloseWrite()
+		_, err := client.Read(make([]byte, 1))
+		clientErr <- err
+		_ = client.Close()
+	}(client)
+	data, err := io.ReadAll(server)
+	require.NoError(t, err)
+	require.Equal(t, "next", string(data))
+	require.NoError(t, server.CloseWrite())
+	require.NoError(t, server.Close())
+	require.ErrorIs(t, <-clientErr, io.EOF)
+	requireReusable(clientDone, serverDone)
+}

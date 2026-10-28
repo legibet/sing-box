@@ -11,29 +11,32 @@ import (
 	"github.com/sagernet/sing/common"
 )
 
+// streamCloseTimeout bounds how long Close waits for the peer to end its side
+// of the stream before dropping the conn.
+const streamCloseTimeout = 5 * time.Second
+
 // streamConn presents one logical proxy stream as a net.Conn on top of a
 // shared TLS connection. It frames every Write (splitting at maxFrameData)
-// and parses incoming frames in Read. The first paddedFrames frames in each
-// direction carry random padding; see protocol.go.
+// and parses incoming frames in Read.
 //
-// streamConn supports TCP-style half-close: CloseWrite sends an EOS marker in
-// the write direction; Read returns io.EOF once the peer's EOS is observed.
-// Close finalises the stream and reports through onClose whether the
-// underlying conn ended cleanly enough to be reused (both halves reached EOS
-// and no IO error occurred). When not reusable, Close also closes the
-// underlying conn so that any concurrent Read or Write is unblocked.
+// Close ends whichever directions are still open: it sends an abort if no
+// terminal frame was sent yet, and drains incoming frames up to the peer's
+// terminal frame. onClose then reports whether the conn is aligned for the
+// next stream; it is not after an IO or protocol error, or when the peer
+// does not finish within streamCloseTimeout.
 type streamConn struct {
 	conn net.Conn
 
 	readMu  sync.Mutex
 	readBuf []byte
-	readEOS atomic.Bool
+	readErr error
 
-	writeMu  sync.Mutex
-	writePad padding
-	writeEOS atomic.Bool
+	writeMu   sync.Mutex
+	writePad  padding
+	writeDone bool
 
 	failed    atomic.Bool
+	closed    atomic.Bool
 	closeOnce sync.Once
 	onClose   func(reusable bool)
 }
@@ -45,36 +48,51 @@ func newStreamConn(conn net.Conn, onClose func(reusable bool)) *streamConn {
 func (c *streamConn) Read(p []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
 	// Loop over empty data frames: a malicious peer may send frames with
 	// dataLen=0, and returning (0, nil) to the caller would violate the
 	// io.Reader contract.
 	for len(c.readBuf) == 0 {
-		if c.readEOS.Load() {
-			return 0, io.EOF
+		if c.readErr != nil {
+			return 0, c.readErr
 		}
 		data, err := readFrame(c.conn)
-		switch {
-		case err == nil:
-			c.readBuf = data
-		case errors.Is(err, errEOS):
-			c.readEOS.Store(true)
-			return 0, io.EOF
-		default:
-			// Anything else — including a bare io.EOF — means the
-			// stream did not end cleanly; mark the conn unreusable.
-			c.failed.Store(true)
-			return 0, err
+		if err != nil {
+			var idle *idleTimeout
+			if errors.As(err, &idle) {
+				return 0, idle.err
+			}
+			c.endRead(err)
+			return 0, c.readErr
 		}
+		c.readBuf = data
 	}
 	n := copy(p, c.readBuf)
 	c.readBuf = c.readBuf[n:]
 	return n, nil
 }
 
+// endRead records why the read direction stopped. Only a terminal frame
+// keeps the conn aligned.
+func (c *streamConn) endRead(err error) {
+	var end *streamEnd
+	if errors.As(err, &end) {
+		c.readErr = end.err
+		return
+	}
+	c.failed.Store(true)
+	c.readErr = err
+}
+
 func (c *streamConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if c.writeEOS.Load() {
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	if c.writeDone {
 		return 0, io.ErrClosedPipe
 	}
 	written := 0
@@ -90,77 +108,118 @@ func (c *streamConn) Write(p []byte) (int, error) {
 	return written, nil
 }
 
-func (c *streamConn) CloseWrite() error {
+// endWrite sends the write direction's terminal frame unless one was sent.
+func (c *streamConn) endWrite(writeEnd func(io.Writer) error) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if c.writeEOS.Load() {
+	if c.writeDone {
 		return nil
 	}
-	c.writeEOS.Store(true)
-	if err := writeEOS(c.conn); err != nil {
+	c.writeDone = true
+	if err := writeEnd(c.conn); err != nil {
 		c.failed.Store(true)
 		return err
 	}
 	return nil
 }
 
+func (c *streamConn) CloseWrite() error {
+	return c.endWrite(writeEOS)
+}
+
 // HandshakeFailure is invoked by the sing-box routing layer when the upstream
-// dial of the requested destination fails. The reason is forwarded to the
-// peer as a frameErr marker so the client surfaces a meaningful error
-// instead of a bare EOF. After this call the write side is finalised; Close
-// will then tear the underlying conn down because the stream did not end
-// cleanly.
+// dial fails; the reason reaches the client as the error from its Read.
 func (c *streamConn) HandshakeFailure(err error) error {
 	if err == nil {
 		return nil
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if c.writeEOS.Load() {
-		return nil
-	}
-	c.writeEOS.Store(true)
-	if wErr := writeErr(c.conn, err.Error()); wErr != nil {
-		c.failed.Store(true)
-		return wErr
-	}
-	return nil
+	return c.endWrite(func(w io.Writer) error { return writeErr(w, err.Error()) })
 }
 
 func (c *streamConn) Close() error {
 	c.closeOnce.Do(func() {
-		readEOS := c.readEOS.Load()
-		writeEOS := c.writeEOS.Load()
-		reusable := readEOS && writeEOS && !c.failed.Load()
-		// Deadlines live on the shared TLS conn and would fire on the next
-		// stream. If a leftover deadline cannot be cleared, drop the conn.
-		if reusable && c.conn.SetDeadline(time.Time{}) != nil {
-			reusable = false
-		}
-		// When not reusable, eagerly close the underlying conn before
-		// touching writeMu in CloseWrite: a Read or Write may be blocked
-		// on it, and an unreusable connection has nothing to lose.
-		if !reusable {
+		c.closed.Store(true)
+		if c.failed.Load() {
 			common.Close(c.conn)
+			c.onClose(false)
+			return
 		}
-		if !writeEOS {
-			_ = c.CloseWrite()
-		}
-		c.onClose(reusable)
+		go c.finish()
 	})
 	return nil
+}
+
+// finish sends the abort and drains in parallel: the peer may be blocked
+// writing to us and only reads again once we read. Each waits for a Read or
+// Write still in flight to return first. A failure on either side closes the
+// conn to unblock the other.
+func (c *streamConn) finish() {
+	timer := time.AfterFunc(streamCloseTimeout, func() { common.Close(c.conn) })
+	written := make(chan struct{})
+	go func() {
+		_ = c.endWrite(func(w io.Writer) error { return writeErr(w, "") })
+		if c.failed.Load() {
+			common.Close(c.conn)
+		}
+		close(written)
+	}()
+	c.drain()
+	if c.failed.Load() {
+		common.Close(c.conn)
+	}
+	<-written
+	reusable := timer.Stop() && !c.failed.Load() && c.conn.SetDeadline(time.Time{}) == nil
+	if !reusable {
+		common.Close(c.conn)
+	}
+	c.onClose(reusable)
+}
+
+// drain discards incoming frames until the read direction has ended.
+func (c *streamConn) drain() {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	c.readBuf = nil
+	if c.conn.SetReadDeadline(time.Time{}) != nil {
+		c.failed.Store(true)
+		return
+	}
+	for c.readErr == nil {
+		if _, err := readFrame(c.conn); err != nil {
+			c.endRead(err)
+		}
+	}
 }
 
 func (c *streamConn) LocalAddr() net.Addr  { return c.conn.LocalAddr() }
 func (c *streamConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 
-func (c *streamConn) SetDeadline(t time.Time) error      { return c.conn.SetDeadline(t) }
-func (c *streamConn) SetReadDeadline(t time.Time) error  { return c.conn.SetReadDeadline(t) }
-func (c *streamConn) SetWriteDeadline(t time.Time) error { return c.conn.SetWriteDeadline(t) }
+// Deadline setters refuse once the stream is closed, since the conn may
+// already carry the next stream.
+func (c *streamConn) SetDeadline(t time.Time) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	return c.conn.SetDeadline(t)
+}
 
-// NeedAdditionalReadDeadline lets sing-box install per-read timeouts; streams
-// share a long-lived TLS connection, so their idle behaviour differs from a
-// raw TCP conn.
+func (c *streamConn) SetReadDeadline(t time.Time) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	return c.conn.SetReadDeadline(t)
+}
+
+func (c *streamConn) SetWriteDeadline(t time.Time) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	return c.conn.SetWriteDeadline(t)
+}
+
+// NeedAdditionalReadDeadline makes sing-box keep its own read deadlines, such
+// as the sniff timeout, on a wrapper: firing mid-frame would break the frame
+// alignment and lose the conn.
 func (c *streamConn) NeedAdditionalReadDeadline() bool { return true }
 
 func (c *streamConn) Upstream() any { return c.conn }
